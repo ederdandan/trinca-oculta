@@ -6,9 +6,11 @@
   "scripts": {
     "build:css": "tailwindcss -i ./src/app.css -o ./css/app.css --minify",
     "watch:css": "tailwindcss -i ./src/app.css -o ./css/app.css --watch",
-    "serve": "npx --yes http-server -c-1 -p 8080 ."
+    "serve": "npx --yes http-server -c-1 -p 8080 .",
+    "test": "node --test tests/*.test.mjs"
   },
   "devDependencies": {
+    "jsdom": "^31.0.1",
     "tailwindcss": "^3.4.17"
   }
 }

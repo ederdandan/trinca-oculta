@@ -44,7 +44,11 @@
   const STORAGE_KEYS = {
     profiles: 'trinca-oculta.profiles.v1',
     prefs: 'trinca-oculta.prefs.v1',
-    match: 'trinca-oculta.match.v1'
+    match: 'trinca-oculta.match.v1',
+    // Identidades de rede por sala (ver §6b): um id por papel ('host' ou
+    // 'guest') e código de sala, persistido neste aparelho. Recarregar a
+    // página não muda o id — o outro lado reconhece quem voltou.
+    netIds: 'trinca-oculta.netids.v1'
   };
 
   /* ---------------------------------------------------------------------------
@@ -602,6 +606,10 @@
     // (aparelho local ou anfitrião online) e transmitido no snapshot; o
     // convidado só exibe, nunca decide. null = sem timer neste turno.
     turnDeadline: null,
+    // Id da última ACTION do convidado que o anfitrião aplicou de fato
+    // (ver §6b). Vai no snapshot: é a confirmação (ack) da jogada.
+    // null = nenhuma ação aplicada ainda nesta partida.
+    lastAppliedAid: null,
     // Aviso de que um bot assumiu o lugar de quem saiu, ex.:
     // "🤖 Bot assumiu o lugar de Maria, que saiu". null = ninguém assumiu.
     takeoverNotice: null
@@ -682,8 +690,62 @@
     hostId: null,
     hostProfile: null,
     joinTimer: null,
-    hostAttempts: 0
+    hostAttempts: 0,
+    // --- ressincronização online (§6b) ---
+    stateSeq: 0,          // nº do último STATE enviado pelo anfitrião
+    lastStateSeq: 0,      // nº do último STATE recebido pelo convidado
+    lastBroadcastAt: 0,   // Date.now() do último STATE enviado (anfitrião)
+    lastStateAt: 0,       // Date.now() do último STATE recebido (convidado)
+    seenActionIds: [],    // aids de ACTION já aplicadas (idempotência)
+    pendingAction: null,  // { aid, payload, attempts } — ação do convidado sem ack
+    actionTimer: null,    // reenvio/aviso da ação pendente (~2s)
+    resyncWarned: false,  // aviso de conexão instável já exibido neste episódio
+    guestLeaveTimer: null // cortesia de 5s antes de virar bot quem saiu sem avisar
   };
+
+  /* ---------------------------------------------------------------------------
+     6b. RESSINCRONIZAÇÃO ONLINE — o transporte não é confiável
+     ---------------------------------------------------------------------------
+     Problema original: STATE e ACTION eram "atire e esqueça". Se o STATE da
+     troca de vez se perdesse, o convidado ficava em 'resolving' para sempre;
+     se a ACTION do convidado se perdesse, o clique sumia sem feedback; e
+     quem recarregava ganhava um instanceId novo e levava ROOM_FULL.
+     O que existe agora (sem reescrever a rede, sem mudar regras):
+     - Identidade estável por sala: o id de cada papel ('host'/'guest') num
+       código de sala é guardado em localStorage (netIdentity). Recarregar
+       não muda o id; o outro lado reconhece quem voltou. Duas abas do
+       mesmo navegador numa mesma sala têm ids diferentes (uma é 'host',
+       a outra é 'guest' naquela sala).
+     - STATE com sequência + heartbeat: o anfitrião reenvia o STATE completo
+       a cada 5s de silêncio durante a partida; o convidado, se ficar 5s
+       sem STATE novo, pede o estado (STATE_REQUEST) e o anfitrião responde
+       na hora. Os dois usam o interval de 1s do relógio do turno
+       (netSyncTick, tempo real) — e não um timer por broadcast, para não
+       criar tráfego nem timers extras. O timer de turno NÃO é o paliativo:
+       funciona com o tempo em Off.
+     - ACTION com confirmação: cada ação do convidado carrega um id (aid).
+       O anfitrião só aplica uma vez (seenActionIds) e devolve o aid no
+       snapshot (lastAppliedAid) — isso é o ack. Sem ack em ~2s o convidado
+       reenvia sozinho (mesmo aid, até 3 tentativas) e, se nada confirmar,
+       avisa "toque novamente" em vez de fingir que a jogada foi aplicada.
+     - Saída sem aviso tem cortesia de 5s: LEAVE (fechar/recarregar a aba)
+       só vira bot depois de 5s; se o mesmo id voltar (GUEST_HELLO) antes,
+       nada muda. Saída explícita (GUEST_ABORT, botão "Abandonar") continua
+       imediata.
+     - Anfitrião que recarrega: o id dele é o mesmo (netIdentity) e o id do
+       convidado fica salvo junto com a partida (serializeMatch), então o
+       convidado reconhece o HOST_WELCOME/STATE e o anfitrião aceita o
+       STATE_REQUEST do convidado conhecido.
+     --------------------------------------------------------------------------- */
+  function netIdentity(role, roomCode) {
+    const map = loadJSON(STORAGE_KEYS.netIds, {}) || {};
+    const key = `${role}:${roomCode}`;
+    if (typeof map[key] !== 'string' || !map[key]) {
+      map[key] = 'tab_' + randomId(8);
+      saveJSON(STORAGE_KEYS.netIds, map);
+    }
+    return map[key];
+  }
 
   function generateRoomCode() {
     const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZ23456789';
@@ -718,11 +780,14 @@
     if (notify && net.started) sendNet({ type: 'LEAVE' });
     cancelHostReturnWait();
     clearTimeout(net.joinTimer);
+    clearTimeout(net.guestLeaveTimer);
+    clearPendingAction();
     if (net.bc) { try { net.bc.close(); } catch (_) {} }
     if (net.peer) { try { net.peer.destroy(); } catch (_) {} }
     Object.assign(net, {
       started: false, isHost: true, roomCode: null, bc: null, peer: null, conns: [],
-      guestId: null, guestProfile: null, hostId: null, hostProfile: null, joinTimer: null
+      guestId: null, guestProfile: null, hostId: null, hostProfile: null, joinTimer: null,
+      guestLeaveTimer: null, resyncWarned: false
     });
     setUrlRoomParam(null);
     refreshLobbyUI();
@@ -733,6 +798,8 @@
     net.started = true;
     net.isHost = !joining;
     net.roomCode = code.toUpperCase();
+    // Identidade estável por sala (§6b): recarregar não muda o id.
+    net.instanceId = netIdentity(net.isHost ? 'host' : 'guest', net.roomCode);
     state.squadType = 'online';
 
     // Só o convidado mantém ?sala= na URL (recarregar = reentrar na sala).
@@ -791,6 +858,91 @@
     refreshLobbyUI();
   }
 
+  /* Reentra na MESMA sala sem mandar LEAVE (que mataria o lugar) e sem
+     reiniciar o estado local: recria só os canais e pede o estado atual.
+     Usado quando o convidado, já dentro da partida, tenta entrar de novo
+     na mesma sala (formulário) — ex.: depois de uma queda abrupta. */
+  function rejoinSameRoom() {
+    if (!net.started || net.isHost || !net.roomCode) return;
+    if (net.bc) { try { net.bc.close(); } catch (_) {} net.bc = null; }
+    if ('BroadcastChannel' in window) {
+      try {
+        net.bc = new BroadcastChannel('trinca_oculta_' + net.roomCode);
+        net.bc.onmessage = (e) => handleNetworkMessage(e.data);
+      } catch (_) {}
+    }
+    if (net.peer && typeof net.peer.connect === 'function') {
+      try { attachPeerConn(net.peer.connect(`trinca-oculta-${net.roomCode}`, { reliable: true })); } catch (_) {}
+    }
+    sendNet({ type: 'GUEST_HELLO', profile: publicProfile() });
+    if (net.hostId) sendNet({ type: 'STATE_REQUEST', to: net.hostId });
+    net.lastStateAt = Date.now(); // o pedido já foi feito; o próximo é em 5s
+    showToast('🔄 Reconectando à sala…');
+  }
+
+  /* --- confirmação de ACTION do convidado (§6b) --- */
+  function sendGuestAction(payload) {
+    if (!net.started || net.isHost || !net.hostId) return;
+    const aid = randomId(8);
+    const action = { ...payload, aid };
+    clearPendingAction();
+    net.pendingAction = { aid, payload: action, attempts: 1 };
+    sendNet({ type: 'ACTION', to: net.hostId, ...action });
+    showToast('📤 Jogada enviada…');
+    scheduleActionCheck();
+  }
+
+  function scheduleActionCheck() {
+    clearTimeout(net.actionTimer);
+    net.actionTimer = null;
+    if (!net.pendingAction) return;
+    net.actionTimer = setTimeout(() => {
+      net.actionTimer = null;
+      const p = net.pendingAction;
+      if (!p) return;
+      if (p.attempts < 3) {
+        // Sem confirmação em ~2s: reenvia a MESMA ação (mesmo aid — o
+        // anfitrião aplica uma só vez e só re-confirma a duplicata).
+        p.attempts += 1;
+        sendNet({ type: 'ACTION', to: net.hostId, ...p.payload });
+        scheduleActionCheck();
+      } else {
+        net.pendingAction = null;
+        showToast('⚠️ Jogada não confirmada — toque novamente.');
+      }
+    }, 2000);
+  }
+
+  function clearPendingAction() {
+    if (net.actionTimer) { clearTimeout(net.actionTimer); net.actionTimer = null; }
+    net.pendingAction = null;
+  }
+
+  /* --- heartbeat do STATE + pedido de STATE (§6b) ---
+     Roda dentro do interval de 1s do relógio do turno (tempo real): o
+     anfitrião reenvia o STATE completo se ficar 5s sem enviar nada, e o
+     convidado pede o estado se ficar 5s sem receber nada. Não cria
+     interval nem timer próprio — é só uma checagem por tick. */
+  function netSyncTick() {
+    if (!net.started || state.squadType !== 'online') return;
+    if (state.phase !== 'playing' && state.phase !== 'resolving') return;
+    const now = Date.now();
+    if (net.isHost) {
+      if (!net.guestId) return;
+      if (now - (net.lastBroadcastAt || 0) >= 5000) broadcastGameState();
+    } else {
+      if (!net.hostId) return;
+      if (now - (net.lastStateAt || 0) >= 5000) {
+        net.lastStateAt = now; // pede de novo só depois de mais 5s
+        sendNet({ type: 'STATE_REQUEST', to: net.hostId });
+        if (!net.resyncWarned) {
+          net.resyncWarned = true;
+          showToast('📶 Conexão instável — sincronizando…');
+        }
+      }
+    }
+  }
+
   function handlePeerError(err, joining) {
     const type = err && err.type;
     if (type === 'unavailable-id' && !joining) {
@@ -835,7 +987,7 @@
   }
 
   function sendNet(payload) {
-    if (!net.started) return;
+    if (!net.started) return null;
     const envelope = { ...payload, mid: randomId(12), sender: net.instanceId, room: net.roomCode };
     if (net.bc) {
       try { net.bc.postMessage(envelope); } catch (_) {}
@@ -845,6 +997,7 @@
         try { c.send(envelope); } catch (_) {}
       }
     });
+    return envelope;
   }
 
   function alreadySeen(mid) {
@@ -869,6 +1022,9 @@
   function handleHostMessage(msg) {
     switch (msg.type) {
       case 'GUEST_HELLO': {
+        // O mesmo id de antes voltou (recarregou): cancela a cortesia de
+        // saída — o lugar dele continua sendo dele (§6b).
+        if (net.guestId && net.guestId === msg.sender) cancelGuestLeaveTimer();
         if (net.guestId && net.guestId !== msg.sender) {
           sendNet({ type: 'ROOM_FULL', to: msg.sender });
           return;
@@ -913,13 +1069,21 @@
         if (msg.sender !== net.guestId) return;
         handleGuestAction(msg);
         break;
+      case 'STATE_REQUEST':
+        // Convidado sem STATE novo há 5s (ou reentrando): responde na hora
+        // com o snapshot completo. Só aceita do convidado conhecido.
+        if (msg.sender !== net.guestId) return;
+        broadcastGameState();
+        break;
       case 'GUEST_ABORT':
         if (msg.sender !== net.guestId) return;
         // Saída explícita do convidado: vira bot na hora (sem espera).
         handleGuestLeft(true);
         break;
       case 'LEAVE':
-        handlePeerGone(msg.sender);
+        // Saída sem aviso (fechar/recarregar a aba): cortesia de 5s antes
+        // de virar bot — quem recarrega volta com o mesmo id (§6b).
+        if (msg.sender === net.guestId) scheduleGuestLeft();
         break;
       default:
         break;
@@ -930,6 +1094,20 @@
     if (state.squadType !== 'online' || state.phase !== 'playing') return;
     const seat = guestSeat();
     if (state.currentTurn !== seat) return; // fora da vez: ignora
+    // Idempotência (§6b): o convidado reenvia a mesma ação (mesmo aid)
+    // quando não recebe confirmação. Aplicar duas vezes revelaria uma
+    // carta a mais; aqui só re-confirma com um STATE novo.
+    if (msg.aid && net.seenActionIds.includes(msg.aid)) {
+      broadcastGameState();
+      return;
+    }
+    if (msg.aid) {
+      net.seenActionIds.push(msg.aid);
+      if (net.seenActionIds.length > 200) net.seenActionIds.shift();
+      // Só marca como aplicada quando a ação passa nas checagens acima:
+      // é esse aid que vai no snapshot como confirmação (ack).
+      state.lastAppliedAid = msg.aid;
+    }
     if (msg.kind === 'table') {
       revealTableCard(Number(msg.index));
     } else if (msg.kind === 'hand') {
@@ -945,10 +1123,33 @@
     // por causa da saída de outro jogador (ver §7d).
     if (net.isHost) {
       if (!senderId || senderId !== net.guestId) return;
-      handleGuestLeft(false);
+      // Queda da conexão (PeerJS fecha ao recarregar): mesma cortesia de
+      // 5s do LEAVE, antes de virar bot (§6b).
+      scheduleGuestLeft();
     } else if (senderId && senderId === net.hostId) {
       handleHostGone();
     }
+  }
+
+  /* Cortesia de 5s antes de virar bot quem saiu sem avisar (§6b): quem
+     recarrega a aba volta com o mesmo id e o GUEST_HELLO cancela a espera.
+     Saída explícita (GUEST_ABORT) não passa por aqui — é imediata. */
+  function scheduleGuestLeft() {
+    if (!net.isHost || !net.guestId) return;
+    if (state.phase === 'lobby' || state.squadType !== 'online') {
+      handleGuestLeft(false);
+      return;
+    }
+    if (net.guestLeaveTimer) return; // já aguardando o retorno
+    showToast('⏳ Convidado saiu — aguardando retorno…');
+    net.guestLeaveTimer = setTimeout(() => {
+      net.guestLeaveTimer = null;
+      handleGuestLeft(false);
+    }, 5000);
+  }
+
+  function cancelGuestLeaveTimer() {
+    if (net.guestLeaveTimer) { clearTimeout(net.guestLeaveTimer); net.guestLeaveTimer = null; }
   }
 
   /* --- lado do convidado --- */
@@ -1028,6 +1229,8 @@
       // Timer: transmite o PRAZO, não o restante — cada lado calcula o
       // restante localmente, sem tráfego a cada segundo.
       turnDeadline: state.turnDeadline,
+      // Confirmação da última ACTION aplicada (ack, §6b).
+      appliedAid: state.lastAppliedAid || null,
       takeoverNotice: state.takeoverNotice,
       players: state.players.map((p) => ({
         id: p.id,
@@ -1049,7 +1252,9 @@
 
   function broadcastGameState() {
     if (net.started && net.isHost && net.guestId && state.squadType === 'online' && state.phase !== 'lobby') {
-      sendNet({ type: 'STATE', to: net.guestId, snapshot: buildGuestSnapshot() });
+      net.stateSeq += 1;
+      net.lastBroadcastAt = Date.now();
+      sendNet({ type: 'STATE', seq: net.stateSeq, to: net.guestId, snapshot: buildGuestSnapshot() });
     }
     state.events = [];
   }
@@ -1078,6 +1283,7 @@
       phase,
       currentTurn: int(s.currentTurn, 0, count - 1),
       turnDeadline: (typeof s.turnDeadline === 'number' && Number.isFinite(s.turnDeadline) && s.turnDeadline > 0) ? s.turnDeadline : null,
+      appliedAid: typeof s.appliedAid === 'string' ? s.appliedAid.slice(0, 16) : null,
       takeoverNotice: typeof s.takeoverNotice === 'string' ? s.takeoverNotice.slice(0, 200) : null,
       result: res ? {
         team: res.team === 'A' || res.team === 'B' ? res.team : null,
@@ -1112,6 +1318,12 @@
     const s = sanitizeSnapshot(raw);
     if (!s) return;
     cancelHostReturnWait(); // anfitrião voltou (ou há estado novo): cancela takeover
+    net.resyncWarned = false; // STATE novo chegou: o episódio de instabilidade acabou
+    net.lastStateAt = Date.now();
+    if (typeof raw?.seq === 'number' && raw.seq > 0) net.lastStateSeq = raw.seq;
+    // Ack da ACTION pendente (§6b): o snapshot traz o aid aplicado.
+    if (net.pendingAction && s.appliedAid === net.pendingAction.aid) clearPendingAction();
+    if (s.phase === 'gameover') clearPendingAction();
     if (s.matchId !== state.matchId) {
       matchToken++;
       localUI.swapMode = false;
@@ -1129,6 +1341,7 @@
       tableCards: s.tableCards,
       turnReveals: s.turnReveals,
       turnDeadline: s.turnDeadline,
+      lastAppliedAid: s.appliedAid,
       takeoverNotice: s.takeoverNotice,
       squadType: 'online'
     });
@@ -1194,6 +1407,9 @@
       eventSeq: state.eventSeq,
       takeoverNotice: state.takeoverNotice,
       roomCode: net.roomCode,
+      // Id estável do convidado (§6b): ao recarregar, o anfitrião volta
+      // reconhecendo o convidado e aceitando o STATE_REQUEST dele.
+      guestId: net.guestId || null,
       guestProfile: net.guestProfile,
       hostProfile: net.hostProfile,
       botMemory,
@@ -1295,6 +1511,7 @@
       events: [],
       takeoverNotice: typeof s.takeoverNotice === 'string' ? s.takeoverNotice : null,
       turnDeadline: null,
+      lastAppliedAid: null,
       players: s.players.map((p, i) => ({
         id: i, name: sanitizeName(p.name, `Jogador ${i + 1}`), seat: p.seat || null,
         team: p.team === 'B' ? 'B' : 'A', isBot: !!p.isBot,
@@ -1319,6 +1536,10 @@
       // convidado reentra por ?sala= / GUEST_HELLO e recebe o estado.
       // (Perfis DEPOIS de startNetwork: ele limpa a rede ao iniciar.)
       startNetwork(String(s.roomCode).toUpperCase(), false);
+      // O id do anfitrião é o mesmo de antes (netIdentity, §6b), então o
+      // convidado reconhece o HOST_WELCOME/STATE; e o id do convidado
+      // volta junto, então o STATE_REQUEST dele é aceito.
+      net.guestId = s.guestId || null;
       net.guestProfile = s.guestProfile || null;
       net.hostProfile = s.hostProfile || null;
     }
@@ -1363,6 +1584,9 @@
   }
 
   function tickTurnClock() {
+    // Ressincronização online (§6b): heartbeat/pedido de STATE a cada 1s
+    // real, independente do timer de turno (funciona com ele em Off).
+    netSyncTick();
     const clock = $('turn-clock');
     if (!clock) return;
     const p = state.players[state.currentTurn];
@@ -1430,6 +1654,7 @@
 
   function handleGuestLeft(explicit) {
     // Lado do anfitrião: estado completo, troca fiel por bot.
+    cancelGuestLeaveTimer();
     const seat = guestSeat();
     const name = (net.guestProfile && net.guestProfile.name) || 'Convidado';
     net.guestId = null;
@@ -1633,6 +1858,7 @@
       eventSeq: 0,
       phase: 'playing',
       turnDeadline: null,
+      lastAppliedAid: null,
       takeoverNotice: null
     });
     localUI.swapMode = false;
@@ -1677,7 +1903,7 @@
   function onLocalTableClick(index) {
     if (!canLocalUserAct() || localUI.swapMode) return;
     if (isGuestClient()) {
-      sendNet({ type: 'ACTION', to: net.hostId, kind: 'table', index });
+      sendGuestAction({ kind: 'table', index });
       return;
     }
     revealTableCard(index);
@@ -1686,7 +1912,7 @@
   function onLocalHandEdgeClick(targetIdx, edge) {
     if (!canLocalUserAct() || localUI.swapMode) return;
     if (isGuestClient()) {
-      sendNet({ type: 'ACTION', to: net.hostId, kind: 'hand', targetIdx, edge });
+      sendGuestAction({ kind: 'hand', targetIdx, edge });
       return;
     }
     revealHandEdge(targetIdx, edge);
@@ -1924,7 +2150,7 @@
     if (!localUI.swapMode || !canLocalUserAct()) return;
     localUI.swapMode = false;
     if (isGuestClient()) {
-      sendNet({ type: 'ACTION', to: net.hostId, kind: 'swap', handIndex });
+      sendGuestAction({ kind: 'swap', handIndex });
       renderGameBoard();
       return;
     }
@@ -2781,6 +3007,13 @@
     }
     input.value = '';
     input.blur();
+    // Já dentro da partida nesta sala: não reinicia a rede (o stopNetwork
+    // mandaria LEAVE e mataria o lugar) — só reconecta e pede o estado.
+    if (val === net.roomCode && net.started && !net.isHost
+      && (state.phase === 'playing' || state.phase === 'resolving')) {
+      rejoinSameRoom();
+      return;
+    }
     startNetwork(val, true);
   });
   $('btn-leave-room').addEventListener('click', () => selectSquad('bots'));
