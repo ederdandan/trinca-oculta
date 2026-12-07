@@ -43,7 +43,8 @@
 
   const STORAGE_KEYS = {
     profiles: 'trinca-oculta.profiles.v1',
-    prefs: 'trinca-oculta.prefs.v1'
+    prefs: 'trinca-oculta.prefs.v1',
+    match: 'trinca-oculta.match.v1'
   };
 
   /* ---------------------------------------------------------------------------
@@ -488,8 +489,52 @@
   /* ---------------------------------------------------------------------------
      3. PREFERÊNCIAS (TEMA E SOM)
      --------------------------------------------------------------------------- */
-  const prefs = Object.assign({ theme: 'mystic', sound: true }, loadJSON(STORAGE_KEYS.prefs, {}));
+  const prefs = Object.assign({ theme: 'mystic', sound: true, opponentsLayout: 'auto', turnTime: 20 }, loadJSON(STORAGE_KEYS.prefs, {}));
   function persistPrefs() { saveJSON(STORAGE_KEYS.prefs, prefs); }
+
+  /* Tempo de turno (segundos; 0 = desligado). Padrão 20s. */
+  const TURN_TIME_OPTIONS = [0, 10, 20, 30, 60];
+  function applyTurnTime(value) {
+    const v = Number(value);
+    prefs.turnTime = TURN_TIME_OPTIONS.includes(v) ? v : 20;
+    document.querySelectorAll('[data-turn-time-btn]').forEach((btn) => {
+      const active = Number(btn.dataset.turnTimeBtn) === prefs.turnTime;
+      btn.style.borderColor = active ? 'var(--accent)' : 'var(--panel-border)';
+      btn.setAttribute('aria-pressed', String(active));
+    });
+  }
+
+  /* ---------------------------------------------------------------------------
+     3b. APRESENTAÇÃO DOS OUTROS JOGADORES (A: ao redor / B: carrossel / C: lista)
+     Preferência salva em localStorage junto com tema e som.
+     'auto': tela larga (>= 768px, computador) -> 'around'; tela estreita
+     (celular) -> 'carousel'. Valor inválido cai para 'auto'.
+     --------------------------------------------------------------------------- */
+  const OPPONENTS_LAYOUTS = ['auto', 'around', 'carousel', 'list'];
+
+  function applyOpponentsLayout(layoutKey) {
+    if (!OPPONENTS_LAYOUTS.includes(layoutKey)) layoutKey = 'auto';
+    prefs.opponentsLayout = layoutKey;
+    document.querySelectorAll('[data-opponents-layout-btn]').forEach((btn) => {
+      const active = btn.dataset.opponentsLayoutBtn === layoutKey;
+      btn.style.borderColor = active ? 'var(--accent)' : 'var(--panel-border)';
+      btn.setAttribute('aria-pressed', String(active));
+    });
+  }
+
+  function effectiveOpponentsLayout() {
+    if (prefs.opponentsLayout !== 'auto') return prefs.opponentsLayout;
+    try {
+      return window.innerWidth >= 768 ? 'around' : 'carousel';
+    } catch (_) {
+      return 'around';
+    }
+  }
+
+  // Último modelo efetivo já renderizado; o listener de resize só
+  // re-renderiza quando ele muda.
+  let lastEffectiveOpponentsLayout = null;
+  let opponentsResizeTimer = null;
 
   function applyTheme(themeKey) {
     if (!['mystic', 'wood', 'cyber'].includes(themeKey)) themeKey = 'mystic';
@@ -552,18 +597,38 @@
     turnReveals: [],
     result: null,         // { team: 'A'|'B'|null, winnerIdx, reason }
     events: [],
-    eventSeq: 0
+    eventSeq: 0,
+    // Prazo (epoch ms) do turno atual, decidido pela autoridade da partida
+    // (aparelho local ou anfitrião online) e transmitido no snapshot; o
+    // convidado só exibe, nunca decide. null = sem timer neste turno.
+    turnDeadline: null,
+    // Aviso de que um bot assumiu o lugar de quem saiu, ex.:
+    // "🤖 Bot assumiu o lugar de Maria, que saiu". null = ninguém assumiu.
+    takeoverNotice: null
   };
 
   const localUI = {
     swapMode: false,
     privacyHold: false,
     lastEventSeq: 0,
-    statsRecordedFor: null
+    statsRecordedFor: null,
+    selectedOpponentIdx: null // modelo carrossel: jogador expandido no painel
   };
 
   let botMemory = {};     // só no anfitrião: cardId -> número já visto
   let matchToken = 0;     // invalida timers de partidas/telas anteriores
+
+  // PERFORMANCE: estes são os únicos timers de longa duração do jogo.
+  // - turnClockTimer: UM único interval de 1s (criado uma vez na
+  //   inicialização) que só atualiza o texto do relógio do turno; a
+  //   expiração usa o mesmo tick, sem criar interval por turno.
+  // - hostReturnTimer: UM único setTimeout de cortesia (20s) para o
+  //   anfitrião voltar depois de desconectar; é limpo ao reconectar.
+  // - opponentsResizeTimer: debounce do resize (já existia).
+  // Não há interval por carta, por reveal ou por broadcast.
+  let turnClockTimer = null;
+  let hostReturnTimer = null;
+  let hostRetryTimer = null;
 
   function later(fn, ms) {
     const token = matchToken;
@@ -651,6 +716,7 @@
 
   function stopNetwork(notify = true) {
     if (notify && net.started) sendNet({ type: 'LEAVE' });
+    cancelHostReturnWait();
     clearTimeout(net.joinTimer);
     if (net.bc) { try { net.bc.close(); } catch (_) {} }
     if (net.peer) { try { net.peer.destroy(); } catch (_) {} }
@@ -816,14 +882,16 @@
           showToast(`🤝 ${net.guestProfile.name} entrou na sala!`);
         }
         // Convidado que recarregou durante a partida volta para o mesmo lugar.
+        // Se o lugar dele já virou bot (ele saiu antes), ele não retoma o
+        // lugar — mas recebe o estado atual e acompanha como espectador.
         if (state.phase !== 'lobby' && state.squadType === 'online') {
           const seatPlayer = state.players[guestSeat()];
           if (seatPlayer && !seatPlayer.isBot) {
             seatPlayer.name = net.guestProfile.name;
             seatPlayer.avatar = playerAvatarFromProfile(net.guestProfile, 'guest');
             renderGameBoard();
-            broadcastGameState();
           }
+          broadcastGameState();
         }
         refreshLobbyUI();
         break;
@@ -847,10 +915,8 @@
         break;
       case 'GUEST_ABORT':
         if (msg.sender !== net.guestId) return;
-        if (state.phase !== 'lobby' && state.squadType === 'online') {
-          showToast('🚪 O convidado saiu da partida.');
-          goToLobby();
-        }
+        // Saída explícita do convidado: vira bot na hora (sem espera).
+        handleGuestLeft(true);
         break;
       case 'LEAVE':
         handlePeerGone(msg.sender);
@@ -875,19 +941,13 @@
   }
 
   function handlePeerGone(senderId) {
+    // Quem sai vira bot e a partida continua — ninguém volta ao lobby
+    // por causa da saída de outro jogador (ver §7d).
     if (net.isHost) {
       if (!senderId || senderId !== net.guestId) return;
-      const name = net.guestProfile?.name || 'Convidado';
-      net.guestId = null;
-      net.guestProfile = null;
-      showToast(`🚪 ${name} saiu da sala.`);
-      if (state.phase !== 'lobby' && state.squadType === 'online') goToLobby();
-      refreshLobbyUI();
+      handleGuestLeft(false);
     } else if (senderId && senderId === net.hostId) {
-      showToast('🚪 O anfitrião fechou a sala.');
-      stopNetwork(false);
-      state.squadType = 'bots';
-      goToLobby();
+      handleHostGone();
     }
   }
 
@@ -897,6 +957,7 @@
       if (net.hostId && net.hostId !== msg.sender) return;
       const firstTime = !net.hostId;
       net.hostId = msg.sender;
+      cancelHostReturnWait(); // anfitrião voltou: cancela o takeover
       clearTimeout(net.joinTimer);
       net.hostProfile = { name: sanitizeName(msg.profile?.name, 'Anfitrião'), avatar: sanitizeProfileAvatar(msg.profile?.avatar) };
       applyRoomConfig(msg);
@@ -929,10 +990,9 @@
         applySnapshot(msg.snapshot);
         break;
       case 'MATCH_ABORT':
-        if (state.phase !== 'lobby') {
-          showToast('🚪 O anfitrião voltou ao lobby.');
-          goToLobby();
-        }
+        // Anfitrião abandonou: a partida continua — espera o retorno e,
+        // se não voltar, um bot assume o lugar dele (ver §7d).
+        if (state.phase !== 'lobby') handleHostGone();
         break;
       case 'LEAVE':
         handlePeerGone(msg.sender);
@@ -965,6 +1025,10 @@
       currentTurn: state.currentTurn,
       result: state.result,
       events: state.events,
+      // Timer: transmite o PRAZO, não o restante — cada lado calcula o
+      // restante localmente, sem tráfego a cada segundo.
+      turnDeadline: state.turnDeadline,
+      takeoverNotice: state.takeoverNotice,
       players: state.players.map((p) => ({
         id: p.id,
         name: p.name,
@@ -1013,6 +1077,8 @@
       ruleMode: s.ruleMode === 'spicy' ? 'spicy' : 'classic',
       phase,
       currentTurn: int(s.currentTurn, 0, count - 1),
+      turnDeadline: (typeof s.turnDeadline === 'number' && Number.isFinite(s.turnDeadline) && s.turnDeadline > 0) ? s.turnDeadline : null,
+      takeoverNotice: typeof s.takeoverNotice === 'string' ? s.takeoverNotice.slice(0, 200) : null,
       result: res ? {
         team: res.team === 'A' || res.team === 'B' ? res.team : null,
         winnerIdx: res.winnerIdx == null ? null : int(res.winnerIdx, 0, count - 1),
@@ -1045,6 +1111,7 @@
   function applySnapshot(raw) {
     const s = sanitizeSnapshot(raw);
     if (!s) return;
+    cancelHostReturnWait(); // anfitrião voltou (ou há estado novo): cancela takeover
     if (s.matchId !== state.matchId) {
       matchToken++;
       localUI.swapMode = false;
@@ -1061,6 +1128,8 @@
       players: s.players,
       tableCards: s.tableCards,
       turnReveals: s.turnReveals,
+      turnDeadline: s.turnDeadline,
+      takeoverNotice: s.takeoverNotice,
       squadType: 'online'
     });
     if (state.phase !== 'playing') localUI.swapMode = false;
@@ -1094,6 +1163,375 @@
       default: break;
     }
     if (ev.text) showToast(ev.text);
+  }
+
+  /* ---------------------------------------------------------------------------
+     7b. PERSISTÊNCIA DA PARTIDA (voltar depois de sair do navegador)
+     ---------------------------------------------------------------------------
+     - Salva em localStorage a cada mudança relevante (syncBoard, que já é
+       chamado após cada revelação e cada troca de turno). Só a autoridade
+       salva: aparelho local ou anfitrião online. O convidado NUNCA salva:
+       o snapshot que ele recebe tem mãos alheias e mesa fechada escondidas
+       (id 0 / num 0) e salvar isso destruiria a partida real.
+     - Partida encerrada (gameover) ou abandonada não é ressuscitada:
+       triggerGameOver e requestBackToLobby apagam o save.
+     - Na volta, o prazo do turno é recalculado do zero (tempo cheio para
+       quem está na vez), nunca restaurado de um prazo antigo.
+     --------------------------------------------------------------------------- */
+  let hasSavedMatch = false;
+
+  function serializeMatch() {
+    return {
+      v: 1,
+      savedAt: Date.now(),
+      matchId: state.matchId,
+      format: state.format,
+      squadType: state.squadType,
+      ruleMode: state.ruleMode,
+      phase: state.phase,
+      currentTurn: state.currentTurn,
+      result: state.result,
+      eventSeq: state.eventSeq,
+      takeoverNotice: state.takeoverNotice,
+      roomCode: net.roomCode,
+      guestProfile: net.guestProfile,
+      hostProfile: net.hostProfile,
+      botMemory,
+      players: state.players.map((p) => ({
+        id: p.id, name: p.name, seat: p.seat, team: p.team, isBot: p.isBot,
+        avatar: p.avatar, profileId: p.profileId || null,
+        hand: p.hand.map((c) => ({ id: c.id, num: c.num })),
+        trios: p.trios.slice(), usedSwap: p.usedSwap
+      })),
+      tableCards: state.tableCards.map((c) => ({ id: c.id, num: c.num, revealed: c.revealed, removed: c.removed })),
+      turnReveals: state.turnReveals.map((r) => ({
+        source: r.source, tableIndex: r.tableIndex, playerIdx: r.playerIdx,
+        edge: r.edge, cardId: r.cardId, num: r.num,
+        cardObj: r.cardObj ? { id: r.cardObj.id, num: r.cardObj.num } : null
+      }))
+    };
+  }
+
+  function saveMatch() {
+    if (isGuestClient()) return; // convidado nunca salva (snapshot sanitizado)
+    if (state.phase !== 'playing' && state.phase !== 'resolving') return;
+    if (!state.players.length || !state.matchId) return;
+    hasSavedMatch = saveJSON(STORAGE_KEYS.match, serializeMatch());
+    refreshContinueButton();
+  }
+
+  function clearSavedMatch() {
+    hasSavedMatch = false;
+    try { localStorage.removeItem(STORAGE_KEYS.match); } catch (_) {}
+    refreshContinueButton();
+  }
+
+  function refreshContinueButton() {
+    const btn = $('btn-continue-match');
+    if (!btn) return;
+    btn.classList.toggle('hidden', !(hasSavedMatch && state.phase === 'lobby' && !isGuestClient()));
+  }
+
+  function savedMatchAvailable() {
+    return !!validateSavedMatch(loadJSON(STORAGE_KEYS.match, null));
+  }
+
+  function validateSavedMatch(s) {
+    if (!s || s.v !== 1 || typeof s.matchId !== 'string' || !s.matchId) return null;
+    if (s.format !== '1v1' && s.format !== '2v2') return null;
+    if (!['bots', 'pass', 'online'].includes(s.squadType)) return null;
+    if (s.ruleMode !== 'classic' && s.ruleMode !== 'spicy') return null;
+    if (s.phase !== 'playing' && s.phase !== 'resolving') return null;
+    const count = s.format === '2v2' ? 4 : 2;
+    if (!Array.isArray(s.players) || s.players.length !== count) return null;
+    if (!Array.isArray(s.tableCards) || s.tableCards.length > 16) return null;
+    if (!Number.isInteger(s.currentTurn) || s.currentTurn < 0 || s.currentTurn >= count) return null;
+    // Contabilidade do baralho: cada número 1..12 aparece exatamente 3 vezes
+    // entre mãos + mesa + trincas já feitas (cada trinca = 3 cópias).
+    const perNum = {};
+    const addNum = (n, k = 1) => {
+      if (n >= 1 && n <= 12) { perNum[n] = (perNum[n] || 0) + k; return true; }
+      return false;
+    };
+    let ok = true;
+    s.players.forEach((p) => {
+      if (!Array.isArray(p.hand) || !Array.isArray(p.trios)) { ok = false; return; }
+      p.hand.forEach((c) => { if (!addNum(c.num)) ok = false; });
+      p.trios.forEach((n) => addNum(n, 3));
+    });
+    s.tableCards.forEach((c) => { if (!addNum(c.num)) ok = false; });
+    // Cartas de mão reveladas neste turno estão fora da mão (em
+    // turnReveals, com cardObj) — contam também, senão um save feito
+    // no meio de um turno seria rejeitado como inválido. Cartas da
+    // mesa em turnReveals já estão contadas na mesa (revealed=true).
+    (s.turnReveals || []).forEach((r) => {
+      if (r.source === 'hand' && r.cardObj && !addNum(r.cardObj.num)) ok = false;
+    });
+    if (!ok) return null;
+    for (let n = 1; n <= 12; n++) if (perNum[n] !== 3) return null;
+    if (!Array.isArray(s.turnReveals) || s.turnReveals.length > 3) return null;
+    return s;
+  }
+
+  function restoreSavedMatch() {
+    const s = validateSavedMatch(loadJSON(STORAGE_KEYS.match, null));
+    if (!s) {
+      clearSavedMatch();
+      showToast('⚠️ Não há partida anterior válida para continuar.');
+      return false;
+    }
+    matchToken++;
+    botMemory = (s.botMemory && typeof s.botMemory === 'object') ? s.botMemory : {};
+    const isOnlineHost = s.squadType === 'online';
+    Object.assign(state, {
+      matchId: s.matchId,
+      format: s.format,
+      squadType: s.squadType,
+      ruleMode: s.ruleMode,
+      phase: s.phase,
+      currentTurn: s.currentTurn,
+      result: s.result || null,
+      eventSeq: Number(s.eventSeq) || 0,
+      events: [],
+      takeoverNotice: typeof s.takeoverNotice === 'string' ? s.takeoverNotice : null,
+      turnDeadline: null,
+      players: s.players.map((p, i) => ({
+        id: i, name: sanitizeName(p.name, `Jogador ${i + 1}`), seat: p.seat || null,
+        team: p.team === 'B' ? 'B' : 'A', isBot: !!p.isBot,
+        avatar: sanitizeProfileAvatar(p.avatar), profileId: p.profileId || null,
+        hand: (p.hand || []).map((c) => ({ id: c.id, num: c.num })),
+        trios: (p.trios || []).slice(), usedSwap: !!p.usedSwap
+      })),
+      tableCards: s.tableCards.map((c) => ({ id: c.id, num: c.num, revealed: !!c.revealed, removed: !!c.removed })),
+      turnReveals: (s.turnReveals || []).map((r) => ({
+        source: r.source, tableIndex: r.tableIndex, playerIdx: r.playerIdx,
+        edge: r.edge, cardId: r.cardId, num: r.num,
+        cardObj: r.cardObj ? { id: r.cardObj.id, num: r.cardObj.num } : null
+      }))
+    });
+    localUI.swapMode = false;
+    localUI.privacyHold = false;
+    localUI.selectedOpponentIdx = null;
+    localUI.lastEventSeq = state.eventSeq;
+    $('modal-gameover').classList.add('hidden');
+    if (isOnlineHost && s.roomCode) {
+      // Anfitrião que recarregou: volta como anfitrião da MESMA sala; o
+      // convidado reentra por ?sala= / GUEST_HELLO e recebe o estado.
+      // (Perfis DEPOIS de startNetwork: ele limpa a rede ao iniciar.)
+      startNetwork(String(s.roomCode).toUpperCase(), false);
+      net.guestProfile = s.guestProfile || null;
+      net.hostProfile = s.hostProfile || null;
+    }
+    showGameScreen();
+    if (state.squadType === 'pass') showPrivacyScreen();
+    refreshTurnDeadline();
+    renderGameBoard();
+    broadcastGameState();
+    saveMatch();
+    if (state.players[state.currentTurn] && state.players[state.currentTurn].isBot) scheduleBotMove();
+    showToast('💾 Partida anterior retomada. Boa sorte!');
+    return true;
+  }
+
+  /* ---------------------------------------------------------------------------
+     7c. TEMPO DE TURNO — UM único interval de 1s (ver §5, variáveis globais)
+     ---------------------------------------------------------------------------
+     - Conta só no turno de jogador humano; bot não tem timer e durante
+       'resolving'/gameover o timer pausa (deadline fica null).
+     - A autoridade (aparelho local ou anfitrião) decide a expiração; o
+       convidado só exibe o tempo transmitido no snapshot.
+     - Expirou: cartas já reveladas voltam (mesmo que errar a trinca) e a
+       vez passa. Sem nenhuma revelação, só passa a vez.
+     - Passar o celular: a tela de privacidade PAUSA o timer (o prazo é
+       empurrado 1s por tick enquanto ela está aberta). Decisão: o jogador
+       ainda não viu a mão, então contar esse tempo seria injusto; a pausa
+       é só o tempo da tela de confirmação, não zera o turno.
+     --------------------------------------------------------------------------- */
+  function turnTimerActiveFor(player) {
+    return prefs.turnTime > 0 && state.phase === 'playing' && !!player && !player.isBot;
+  }
+
+  function refreshTurnDeadline() {
+    if (isGuestClient()) return; // convidado nunca decide prazo
+    const p = state.players[state.currentTurn];
+    state.turnDeadline = turnTimerActiveFor(p) ? Date.now() + prefs.turnTime * 1000 : null;
+  }
+
+  function startTurnClockOnce() {
+    if (turnClockTimer) return;
+    turnClockTimer = setInterval(tickTurnClock, 1000);
+  }
+
+  function tickTurnClock() {
+    const clock = $('turn-clock');
+    if (!clock) return;
+    const p = state.players[state.currentTurn];
+    if ($('game-screen').classList.contains('hidden') || state.phase !== 'playing' || !state.turnDeadline || !p || p.isBot) {
+      clock.classList.add('hidden');
+      return;
+    }
+    // Privacidade (passar o celular): pausa sem zerar — empurra o prazo.
+    if (localUI.privacyHold && !isGuestClient()) state.turnDeadline += 1000;
+    const remaining = Math.max(0, Math.ceil((state.turnDeadline - Date.now()) / 1000));
+    clock.textContent = `⏰ ${remaining}s`;
+    clock.classList.remove('hidden');
+    if (remaining <= 0) {
+      clock.classList.add('hidden');
+      if (!isGuestClient()) expireTurn();
+    }
+  }
+
+  function expireTurn() {
+    if (state.phase !== 'playing' || !state.turnDeadline) return;
+    const p = state.players[state.currentTurn];
+    if (!p || p.isBot) return;
+    state.turnDeadline = null;
+    state.phase = 'resolving';
+    emit('miss', '⏰ Tempo esgotado! Vez passada.');
+    syncBoard();
+    later(() => {
+      returnTurnCardsToOrigins();
+      advanceToNextPlayer();
+    }, 900);
+  }
+
+  /* ---------------------------------------------------------------------------
+     7d. QUEM SAI VIRA BOT (online) — a partida não morre
+     ---------------------------------------------------------------------------
+     - Anfitrião com o estado completo: quando o convidado sai, o lugar dele
+       vira bot FIELMENTE (mesma mão, mesmas cartas, mesmas trincas). Só
+       muda isBot/avatar e aparece o aviso.
+     - Convidado com snapshot sanitizado: ele NÃO tem as cartas escondidas
+       do anfitrião (mãos alheias e mesa fechada chegam como id 0 / num 0).
+       Limite honesto: para continuar, o convidado reconstrói o que falta
+       redistribuindo as cartas ainda desconhecidas do baralho restante,
+       de forma consistente com as contagens (nº de cartas por mão, cartas
+       da mesa, trincas e cartas já reveladas/conhecidas nunca mudam). As
+       cartas escondidas podem não ser as mesmas da partida original — é o
+       preço de continuar sem o anfitrião, e o aviso deixa isso claro.
+       Antes de assumir, o convidado espera 20s (com tentativas de
+       reconexão) para o anfitrião voltar; se voltar, nada muda.
+     - Passar o celular: sair não se aplica (é um aparelho só); não há
+       bot de reposição nesse modo.
+     --------------------------------------------------------------------------- */
+  function convertPlayerToBot(idx, leaverName) {
+    const p = state.players[idx];
+    if (!p || p.isBot) return false;
+    p.isBot = true;
+    p.avatar = { type: 'emoji', value: '🤖' };
+    state.takeoverNotice = `🤖 Bot assumiu o lugar de ${leaverName}, que saiu`;
+    return true;
+  }
+
+  function cancelHostReturnWait() {
+    if (hostReturnTimer) { clearTimeout(hostReturnTimer); hostReturnTimer = null; }
+    if (hostRetryTimer) { clearTimeout(hostRetryTimer); hostRetryTimer = null; }
+  }
+
+  function handleGuestLeft(explicit) {
+    // Lado do anfitrião: estado completo, troca fiel por bot.
+    const seat = guestSeat();
+    const name = (net.guestProfile && net.guestProfile.name) || 'Convidado';
+    net.guestId = null;
+    net.guestProfile = null;
+    if (state.phase === 'lobby' || state.squadType !== 'online') {
+      showToast(`🚪 ${name} saiu da sala.`);
+      refreshLobbyUI();
+      return;
+    }
+    convertPlayerToBot(seat, name);
+    showToast(`🤖 Bot assumiu o lugar de ${name}, que saiu`);
+    syncBoard();
+    if (state.phase === 'playing' && state.currentTurn === seat) scheduleBotMove();
+    refreshLobbyUI();
+  }
+
+  function handleHostGone() {
+    // Lado do convidado: espera 20s pelo retorno do anfitrião, com
+    // tentativas de reconexão; se não voltar, assume como novo anfitrião.
+    if (state.phase === 'lobby' || state.squadType !== 'online') return;
+    if (hostReturnTimer) return; // já esperando
+    showToast('⏳ Anfitrião saiu — aguardando retorno…');
+    // Tentativas de reconexão a cada 5s (máx. 3), num único setTimeout
+    // encadeado; o takeover acontece num único setTimeout de 20s.
+    let attempts = 0;
+    const retry = () => {
+      hostRetryTimer = null;
+      if (state.phase === 'lobby' || net.isHost || attempts >= 3) return;
+      attempts++;
+      try { sendNet({ type: 'GUEST_HELLO', profile: publicProfile() }); } catch (_) {}
+      if (net.peer && typeof net.peer.connect === 'function') {
+        try { attachPeerConn(net.peer.connect(`trinca-oculta-${net.roomCode}`, { reliable: true })); } catch (_) {}
+      }
+      hostRetryTimer = setTimeout(retry, 5000);
+    };
+    hostRetryTimer = setTimeout(retry, 5000);
+    hostReturnTimer = setTimeout(() => { hostReturnTimer = null; takeOverAsNewHost(); }, 20000);
+  }
+
+  function takeOverAsNewHost() {
+    if (state.phase === 'lobby' || net.isHost) return;
+    cancelHostReturnWait();
+    const code = net.roomCode;
+    const oldHostName = (net.hostProfile && net.hostProfile.name) || 'Anfitrião';
+    // 1) Reconstrói as cartas escondidas a partir do baralho restante.
+    reconstructHiddenCardsForTakeover();
+    // 2) Vira anfitrião da mesma sala (re-registra o Peer id da sala).
+    // (Perfil DEPOIS de startNetwork: ele limpa a rede ao iniciar.)
+    startNetwork(code, false);
+    net.hostProfile = publicProfile();
+    // 3) O lugar do anfitrião vira bot e a partida continua.
+    convertPlayerToBot(0, oldHostName);
+    showToast(`🤖 Bot assumiu o lugar de ${oldHostName}, que saiu — as cartas escondidas foram redistribuídas`);
+    refreshTurnDeadline();
+    renderGameBoard();
+    broadcastGameState();
+    saveMatch();
+    if (state.phase === 'playing' && state.players[state.currentTurn] && state.players[state.currentTurn].isBot) scheduleBotMove();
+  }
+
+  function reconstructHiddenCardsForTakeover() {
+    // Cartas conhecidas: mãos com num > 0, mesa revelada/removida,
+    // trincas e cartas de mão em turnReveals (fora da mão no momento).
+    const perNum = {};
+    const addNum = (n, k = 1) => { if (n >= 1 && n <= 12) perNum[n] = (perNum[n] || 0) + k; };
+    let hiddenHandSlots = 0;
+    let hiddenTableSlots = 0;
+    state.players.forEach((p) => {
+      p.hand.forEach((c) => { if (c.num > 0) addNum(c.num); else hiddenHandSlots++; });
+      p.trios.forEach((n) => addNum(n, 3));
+    });
+    state.tableCards.forEach((c) => {
+      if (c.removed || c.revealed) { if (c.num > 0) addNum(c.num); }
+      else if (c.num > 0) addNum(c.num);
+      else hiddenTableSlots++;
+    });
+    state.turnReveals.forEach((r) => { if (r.source === 'hand') addNum(r.num); });
+    // Pool do que ainda não foi visto: 3 cópias de cada número menos o conhecido.
+    const pool = [];
+    for (let n = 1; n <= 12; n++) {
+      const left = 3 - (perNum[n] || 0);
+      for (let i = 0; i < left; i++) pool.push(n);
+    }
+    for (let i = pool.length - 1; i > 0; i--) {
+      const j = Math.floor(Math.random() * (i + 1));
+      [pool[i], pool[j]] = [pool[j], pool[i]];
+    }
+    // Se a contagem divergir (não deveria), completa com números aleatórios
+    // para nunca deixar buraco; sobras são descartadas.
+    let nextId = 37; // ids 1..36 são os do baralho original; 37+ não colidem
+    const draw = () => (pool.length ? pool.pop() : (1 + Math.floor(Math.random() * 12)));
+    state.players.forEach((p) => {
+      p.hand = p.hand.map((c) => (c.num > 0 ? c : { id: nextId++, num: draw() }));
+      sortHandAscending(p.hand);
+    });
+    state.tableCards.forEach((c) => {
+      if (!c.removed && !c.revealed && c.num === 0) { c.id = nextId++; c.num = draw(); }
+    });
+    // botMemory do novo anfitrião: só o que é visível/conhecido.
+    botMemory = {};
+    state.tableCards.forEach((c) => { if (c.revealed && c.num > 0) botMemory[c.id] = c.num; });
+    state.turnReveals.forEach((r) => { if (r.cardId) botMemory[r.cardId] = r.num; });
   }
 
   /* ---------------------------------------------------------------------------
@@ -1193,10 +1631,13 @@
       result: null,
       events: [],
       eventSeq: 0,
-      phase: 'playing'
+      phase: 'playing',
+      turnDeadline: null,
+      takeoverNotice: null
     });
     localUI.swapMode = false;
     localUI.statsRecordedFor = null;
+    localUI.selectedOpponentIdx = null;
 
     $('modal-gameover').classList.add('hidden');
     showGameScreen();
@@ -1208,8 +1649,10 @@
       localUI.privacyHold = false;
     }
 
+    refreshTurnDeadline();
     renderGameBoard();
     broadcastGameState();
+    saveMatch();
     if (state.players[0].isBot) scheduleBotMove();
   }
 
@@ -1278,6 +1721,7 @@
   function syncBoard() {
     renderGameBoard();
     broadcastGameState();
+    saveMatch(); // autoridade salva a cada mudança relevante (local/anfitrião)
   }
 
   function afterReveal() {
@@ -1344,6 +1788,7 @@
     localUI.swapMode = false;
 
     if (state.squadType === 'pass') showPrivacyScreen();
+    refreshTurnDeadline();
     syncBoard();
     if (state.players[state.currentTurn].isBot) scheduleBotMove();
   }
@@ -1393,7 +1838,9 @@
   function triggerGameOver(team, winnerIdx, reason) {
     state.phase = 'gameover';
     state.result = { team, winnerIdx, reason };
+    state.turnDeadline = null;
     localUI.swapMode = false;
+    clearSavedMatch(); // partida encerrada não é ressuscitada
     syncBoard();
     showGameOver();
   }
@@ -1637,50 +2084,139 @@
       }).join('');
     }
 
-    // 2) Oponentes / parceiro
+    // Aviso de bot que assumiu o lugar de quem saiu (online).
+    const takeoverEl = $('bot-takeover-banner');
+    if (takeoverEl) {
+      if (state.takeoverNotice) {
+        takeoverEl.textContent = state.takeoverNotice;
+        takeoverEl.classList.remove('hidden');
+      } else takeoverEl.classList.add('hidden');
+    }
+    // Relógio do turno: o tick de 1s atualiza o texto; aqui só define o
+    // estado inicial a cada render (sem criar timer novo).
+    const clockEl = $('turn-clock');
+    if (clockEl) {
+      const cur = state.players[state.currentTurn];
+      if (turnTimerActiveFor(cur) && state.turnDeadline) {
+        clockEl.textContent = `⏰ ${Math.max(0, Math.ceil((state.turnDeadline - Date.now()) / 1000))}s`;
+        clockEl.classList.remove('hidden');
+      } else clockEl.classList.add('hidden');
+    }
+
+    // 2) Oponentes / parceiro — 3 modelos, escolhidos nos ajustes.
+    //    Todos emitem os mesmos data-action="hand-edge" com data-target e
+    //    data-edge, e a mesma regra de canClick. Só a apresentação muda.
     const oppRow = $('opponents-row');
+    const layout = effectiveOpponentsLayout();
+    lastEffectiveOpponentsLayout = layout;
     const edgeBtn = (p, edge, label, extra, canClick) => `
       <button type="button" ${canClick ? `data-action="hand-edge" data-target="${p.id}" data-edge="${edge}"` : 'disabled'}
         aria-label="Revelar ${edge === 'min' ? 'menor' : 'maior'} carta de ${escapeHtml(p.name)}"
         class="${extra} rounded-xl game-card-back font-black ${canClick ? 'playable-edge' : 'opacity-60'}">
         <span class="pointer-events-none">${label}</span>
       </button>`;
+    const triosText = (p) => (p.trios.length ? p.trios.map((n) => `[${n}]`).join(' ') : '—');
+    // Outros jogadores na ordem relativa à visão (em 1v1, só o oponente;
+    // em 2v2: esquerda = rival, frente = parceiro, direita = rival).
+    const others = is1v1
+      ? [state.players[myIdx === 0 ? 1 : 0]]
+      : [(myIdx + 1) % 4, (myIdx + 2) % 4, (myIdx + 3) % 4].map((i) => state.players[i]);
 
-    if (is1v1) {
-      const opp = state.players[myIdx === 0 ? 1 : 0];
-      const count = opp.hand.length;
-      const canClick = canAct && !swapMode && count > 0;
-      oppRow.className = 'w-full max-w-md mx-auto my-1 shrink-0';
+    if (layout === 'around') {
+      // Modelo A — ao redor da mesa (comportamento atual, sem mudança visual).
+      if (is1v1) {
+        const opp = others[0];
+        const count = opp.hand.length;
+        const canClick = canAct && !swapMode && count > 0;
+        oppRow.className = 'w-full max-w-md mx-auto my-1 shrink-0';
+        oppRow.innerHTML = `
+          <div class="glass-panel rounded-2xl p-2.5 flex items-center justify-between gap-2 ${opp.id === state.currentTurn ? 'ring-2 ring-amber-400' : ''}">
+            ${edgeBtn(opp, 'min', '◀ MENOR', 'px-3.5 py-2.5 text-xs shrink-0', canClick)}
+            <div class="flex items-center gap-2 min-w-0">
+              ${avatarHtml(opp.avatar, 'md')}
+              <div class="min-w-0 text-left">
+                <div class="text-xs font-extrabold truncate">${escapeHtml(opp.name)}</div>
+                <div class="text-[11px] font-bold opacity-80">🃏 ${count} ${count === 1 ? 'carta' : 'cartas'}</div>
+              </div>
+            </div>
+            ${edgeBtn(opp, 'max', 'MAIOR ▶', 'px-3.5 py-2.5 text-xs shrink-0', canClick)}
+          </div>`;
+      } else {
+        oppRow.className = 'grid grid-cols-3 gap-1.5 w-full max-w-md mx-auto my-1 shrink-0';
+        oppRow.innerHTML = others.map((p) => {
+          const isPartner = p.team === me.team;
+          const count = p.hand.length;
+          const canClick = canAct && !swapMode && count > 0;
+          return `
+            <div class="glass-panel rounded-2xl p-2 flex flex-col items-center justify-between gap-1.5 ${p.id === state.currentTurn ? 'ring-2 ring-amber-400' : ''}">
+              <div class="w-full flex items-center gap-1 text-[10px] min-w-0">
+                ${avatarHtml(p.avatar, 'xs')}
+                <span class="font-extrabold truncate flex-1 ${isPartner ? 'text-emerald-300' : ''}">${isPartner ? '🤝 ' : ''}${escapeHtml(p.name)}</span>
+                <span class="font-bold opacity-75 shrink-0">🃏${count}</span>
+              </div>
+              <div class="w-full grid grid-cols-2 gap-1">
+                ${edgeBtn(p, 'min', '◀ MIN', 'py-2 text-[10px] text-center', canClick)}
+                ${edgeBtn(p, 'max', 'MAX ▶', 'py-2 text-[10px] text-center', canClick)}
+              </div>
+            </div>`;
+        }).join('');
+      }
+    } else if (layout === 'carousel') {
+      // Modelo B — carrossel no topo + painel expandido do jogador selecionado.
+      // Seleção padrão: quem está na vez (se for outro jogador), senão o
+      // primeiro outro jogador. Tocar num chip só troca a seleção.
+      let selected = others.find((p) => p.id === localUI.selectedOpponentIdx) || null;
+      if (!selected) selected = others.find((p) => p.id === state.currentTurn) || others[0];
+      const selCount = selected.hand.length;
+      const selCanClick = canAct && !swapMode && selCount > 0;
+      const selIsPartner = selected.team === me.team;
+      oppRow.className = 'w-full max-w-md mx-auto my-1 shrink-0 space-y-1.5';
       oppRow.innerHTML = `
-        <div class="glass-panel rounded-2xl p-2.5 flex items-center justify-between gap-2 ${opp.id === state.currentTurn ? 'ring-2 ring-amber-400' : ''}">
-          ${edgeBtn(opp, 'min', '◀ MENOR', 'px-3.5 py-2.5 text-xs shrink-0', canClick)}
+        <div class="flex gap-1.5 overflow-x-auto custom-scroll pb-0.5" role="tablist" aria-label="Outros jogadores">
+          ${others.map((p) => {
+            const isPartner = p.team === me.team;
+            const isSel = p.id === selected.id;
+            return `
+              <button type="button" data-action="select-opponent" data-target="${p.id}" role="tab" aria-selected="${isSel}"
+                aria-label="Ver ${escapeHtml(p.name)}"
+                class="flex items-center gap-1.5 px-2 py-1.5 rounded-xl soft-panel whitespace-nowrap shrink-0 ${isSel ? 'ring-2 ring-amber-400' : ''} ${p.id === state.currentTurn ? 'ring-1 ring-amber-400/60' : ''}">
+                ${avatarHtml(p.avatar, 'xs')}
+                <span class="font-extrabold text-xs ${isPartner ? 'text-emerald-300' : ''}">${isPartner ? '🤝 ' : ''}${escapeHtml(p.name)}</span>
+                <span class="font-bold text-[11px] opacity-80">🃏${p.hand.length}</span>
+                <span class="font-bold text-[11px] opacity-80">${triosText(p)}</span>
+              </button>`;
+          }).join('')}
+        </div>
+        <div class="glass-panel rounded-2xl p-2.5 flex items-center justify-between gap-2 ${selected.id === state.currentTurn ? 'ring-2 ring-amber-400' : ''}">
+          ${edgeBtn(selected, 'min', '◀ MENOR', 'px-4 py-3 text-sm shrink-0', selCanClick)}
           <div class="flex items-center gap-2 min-w-0">
-            ${avatarHtml(opp.avatar, 'md')}
+            ${avatarHtml(selected.avatar, 'md')}
             <div class="min-w-0 text-left">
-              <div class="text-xs font-extrabold truncate">${escapeHtml(opp.name)}</div>
-              <div class="text-[11px] font-bold opacity-80">🃏 ${count} ${count === 1 ? 'carta' : 'cartas'}</div>
+              <div class="text-xs font-extrabold truncate">${selIsPartner ? '🤝 ' : ''}${escapeHtml(selected.name)}</div>
+              <div class="text-[11px] font-bold opacity-80">🃏 ${selCount} ${selCount === 1 ? 'carta' : 'cartas'} • Trincas ${triosText(selected)}</div>
             </div>
           </div>
-          ${edgeBtn(opp, 'max', 'MAIOR ▶', 'px-3.5 py-2.5 text-xs shrink-0', canClick)}
+          ${edgeBtn(selected, 'max', 'MAIOR ▶', 'px-4 py-3 text-sm shrink-0', selCanClick)}
         </div>`;
     } else {
-      // Ordem relativa à visão: esquerda (rival), frente (parceiro), direita (rival)
-      const order = [(myIdx + 1) % 4, (myIdx + 2) % 4, (myIdx + 3) % 4].map((i) => state.players[i]);
-      oppRow.className = 'grid grid-cols-3 gap-1.5 w-full max-w-md mx-auto my-1 shrink-0';
-      oppRow.innerHTML = order.map((p) => {
+      // Modelo C — lista vertical, uma linha por outro jogador.
+      oppRow.className = 'w-full max-w-md mx-auto my-1 shrink-0 space-y-1.5';
+      oppRow.innerHTML = others.map((p) => {
         const isPartner = p.team === me.team;
         const count = p.hand.length;
         const canClick = canAct && !swapMode && count > 0;
         return `
-          <div class="glass-panel rounded-2xl p-2 flex flex-col items-center justify-between gap-1.5 ${p.id === state.currentTurn ? 'ring-2 ring-amber-400' : ''}">
-            <div class="w-full flex items-center gap-1 text-[10px] min-w-0">
-              ${avatarHtml(p.avatar, 'xs')}
-              <span class="font-extrabold truncate flex-1 ${isPartner ? 'text-emerald-300' : ''}">${isPartner ? '🤝 ' : ''}${escapeHtml(p.name)}</span>
-              <span class="font-bold opacity-75 shrink-0">🃏${count}</span>
+          <div class="glass-panel rounded-2xl px-2.5 py-2 flex items-center justify-between gap-2 ${p.id === state.currentTurn ? 'ring-2 ring-amber-400' : ''}">
+            <div class="flex items-center gap-2 min-w-0 flex-1">
+              ${avatarHtml(p.avatar, 'sm')}
+              <div class="min-w-0 text-left">
+                <div class="text-xs font-extrabold truncate ${isPartner ? 'text-emerald-300' : ''}">${isPartner ? '🤝 ' : ''}${escapeHtml(p.name)}</div>
+                <div class="text-[11px] font-bold opacity-80">🃏 ${count} • Trincas ${triosText(p)}</div>
+              </div>
             </div>
-            <div class="w-full grid grid-cols-2 gap-1">
-              ${edgeBtn(p, 'min', '◀ MIN', 'py-2 text-[10px] text-center', canClick)}
-              ${edgeBtn(p, 'max', 'MAX ▶', 'py-2 text-[10px] text-center', canClick)}
+            <div class="flex gap-1 shrink-0">
+              ${edgeBtn(p, 'min', '◀ MIN', 'px-2.5 py-2 text-[10px]', canClick)}
+              ${edgeBtn(p, 'max', 'MAX ▶', 'px-2.5 py-2 text-[10px]', canClick)}
             </div>
           </div>`;
       }).join('');
@@ -1870,6 +2406,15 @@
       btn.classList.toggle('is-locked', guest);
       btn.setAttribute('aria-pressed', String(btn.dataset.ruleBtn === state.ruleMode));
     });
+    document.querySelectorAll('[data-opponents-layout-btn]').forEach((btn) => {
+      btn.style.borderColor = btn.dataset.opponentsLayoutBtn === prefs.opponentsLayout ? 'var(--accent)' : 'var(--panel-border)';
+      btn.setAttribute('aria-pressed', String(btn.dataset.opponentsLayoutBtn === prefs.opponentsLayout));
+    });
+    document.querySelectorAll('[data-turn-time-btn]').forEach((btn) => {
+      btn.style.borderColor = Number(btn.dataset.turnTimeBtn) === prefs.turnTime ? 'var(--accent)' : 'var(--panel-border)';
+      btn.setAttribute('aria-pressed', String(Number(btn.dataset.turnTimeBtn) === prefs.turnTime));
+    });
+    refreshContinueButton();
     $('config-lock-note').classList.toggle('hidden', !guest);
 
     // Cartão da sala
@@ -1988,8 +2533,10 @@
 
   function goToLobby() {
     matchToken++;
+    cancelHostReturnWait();
     state.phase = 'lobby';
     state.turnReveals = [];
+    state.turnDeadline = null;
     localUI.swapMode = false;
     localUI.privacyHold = false;
     $('game-screen').classList.add('hidden');
@@ -2010,6 +2557,7 @@
       if (net.isHost && net.guestId) sendNet({ type: 'MATCH_ABORT', to: net.guestId });
       if (!net.isHost && net.hostId && inMatch) sendNet({ type: 'GUEST_ABORT', to: net.hostId });
     }
+    clearSavedMatch(); // abandono explícito: não ressuscita a partida
     goToLobby();
   }
 
@@ -2098,6 +2646,25 @@
     if (action === 'table-card') onLocalTableClick(Number(btn.dataset.index));
     else if (action === 'hand-edge') onLocalHandEdgeClick(Number(btn.dataset.target), btn.dataset.edge);
     else if (action === 'swap-card') onLocalSwapClick(Number(btn.dataset.handIndex));
+    else if (action === 'select-opponent') {
+      // Modelo carrossel: só troca o jogador expandido, não revela carta.
+      localUI.selectedOpponentIdx = Number(btn.dataset.target);
+      sfx.tap();
+      renderGameBoard();
+    }
+  });
+
+  // 'auto' depende da largura da tela: ao redimensionar (ex.: girar o
+  // celular, abrir no computador), só re-renderiza se o modelo mudar.
+  window.addEventListener('resize', () => {
+    clearTimeout(opponentsResizeTimer);
+    opponentsResizeTimer = setTimeout(() => {
+      const eff = effectiveOpponentsLayout();
+      if (eff !== lastEffectiveOpponentsLayout && state.players.length) {
+        lastEffectiveOpponentsLayout = eff;
+        renderGameBoard();
+      }
+    }, 200);
   });
 
   document.querySelectorAll('[data-theme-btn]').forEach((btn) => {
@@ -2133,6 +2700,37 @@
       refreshLobbyUI();
       if (net.guestId) sendNet({ type: 'ROOM_CONFIG', to: net.guestId, format: state.format, ruleMode: state.ruleMode });
     });
+  });
+
+  document.querySelectorAll('[data-opponents-layout-btn]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      sfx.tap();
+      applyOpponentsLayout(btn.dataset.opponentsLayoutBtn);
+      persistPrefs();
+      refreshLobbyUI();
+      // Troca na hora, inclusive no meio da partida.
+      if (state.players.length) renderGameBoard();
+    });
+  });
+
+  document.querySelectorAll('[data-turn-time-btn]').forEach((btn) => {
+    btn.addEventListener('click', () => {
+      sfx.tap();
+      applyTurnTime(btn.dataset.turnTimeBtn);
+      persistPrefs();
+      refreshLobbyUI();
+      // Vale já no turno atual: recalcula o prazo de quem está na vez.
+      if (state.phase === 'playing') {
+        refreshTurnDeadline();
+        renderGameBoard();
+      }
+    });
+  });
+
+  $('btn-continue-match').addEventListener('click', () => {
+    sfx.tap();
+    restoreSavedMatch();
+    refreshLobbyUI();
   });
 
   $('btn-sound').addEventListener('click', () => {
@@ -2286,6 +2884,10 @@
      --------------------------------------------------------------------------- */
   applyTheme(prefs.theme);
   applySound(prefs.sound);
+  applyOpponentsLayout(prefs.opponentsLayout);
+  applyTurnTime(prefs.turnTime);
+  startTurnClockOnce(); // UM único interval de 1s para o relógio do turno
+  hasSavedMatch = savedMatchAvailable();
   onProfileChanged();
 
   let invited = null;
@@ -2310,6 +2912,13 @@
     }
   }
   refreshLobbyUI();
+
+  // Partida salva de antes de sair do navegador: oferece continuar.
+  // (Não vale para quem está entrando numa sala por link — o convidado
+  // retoma pela rede, não pelo save local.)
+  if (hasSavedMatch && !invited) {
+    showToast('💾 Partida anterior encontrada — toque em “Continuar partida”.');
+  }
 
   if (!activeProfile()) openProfileScreen({ editId: null, firstRun: true });
 })();
