@@ -269,6 +269,44 @@
         </div>
       </div>
 
+      <!-- Outros jogadores -->
+      <div class="space-y-1">
+        <span class="text-[11px] font-extrabold uppercase tracking-wider block" style="color: var(--text-secondary);">Outros jogadores</span>
+        <div class="grid grid-cols-2 gap-2">
+          <button type="button" data-opponents-layout-btn="auto" class="soft-panel p-2.5 rounded-2xl text-left border-2 transition">
+            <div class="text-xs font-extrabold">✨ Automático</div>
+            <div class="text-[10px] leading-tight mt-0.5" style="color: var(--text-secondary);">O jogo escolhe pelo tamanho da tela</div>
+          </button>
+          <button type="button" data-opponents-layout-btn="around" class="soft-panel p-2.5 rounded-2xl text-left border-2 transition">
+            <div class="text-xs font-extrabold">🪑 Ao redor da mesa</div>
+            <div class="text-[10px] leading-tight mt-0.5" style="color: var(--text-secondary);">Todos visíveis ao redor da mesa</div>
+          </button>
+          <button type="button" data-opponents-layout-btn="carousel" class="soft-panel p-2.5 rounded-2xl text-left border-2 transition">
+            <div class="text-xs font-extrabold">🎠 Carrossel</div>
+            <div class="text-[10px] leading-tight mt-0.5" style="color: var(--text-secondary);">Faixa no topo + painel do jogador</div>
+          </button>
+          <button type="button" data-opponents-layout-btn="list" class="soft-panel p-2.5 rounded-2xl text-left border-2 transition">
+            <div class="text-xs font-extrabold">📋 Lista</div>
+            <div class="text-[10px] leading-tight mt-0.5" style="color: var(--text-secondary);">Uma linha por jogador</div>
+          </button>
+        </div>
+      </div>
+
+      <!-- Tempo de turno -->
+      <div class="space-y-1">
+        <span class="text-[11px] font-extrabold uppercase tracking-wider block" style="color: var(--text-secondary);">Tempo de turno</span>
+        <div class="grid grid-cols-5 gap-1.5">
+          <button type="button" data-turn-time-btn="10" class="soft-panel py-2 rounded-xl text-center border-2 transition"><div class="text-xs font-extrabold">10s</div></button>
+          <button type="button" data-turn-time-btn="20" class="soft-panel py-2 rounded-xl text-center border-2 transition"><div class="text-xs font-extrabold">20s</div></button>
+          <button type="button" data-turn-time-btn="30" class="soft-panel py-2 rounded-xl text-center border-2 transition"><div class="text-xs font-extrabold">30s</div></button>
+          <button type="button" data-turn-time-btn="60" class="soft-panel py-2 rounded-xl text-center border-2 transition"><div class="text-xs font-extrabold">60s</div></button>
+          <button type="button" data-turn-time-btn="0" class="soft-panel py-2 rounded-xl text-center border-2 transition"><div class="text-xs font-extrabold">Off</div></button>
+        </div>
+        <p class="text-[10px]" style="color: var(--text-secondary);">Vale só para jogador humano. Esgotado, as cartas voltam e a vez passa.</p>
+      </div>
+
+      <button type="button" id="btn-continue-match" class="hidden w-full btn-accent py-3 rounded-2xl text-sm shadow-lg">▶ Continuar partida anterior</button>
+
       <div class="flex gap-2 pt-1">
         <button type="button" id="btn-lobby-rules" class="soft-panel px-4 py-3.5 rounded-2xl text-xs font-extrabold active:scale-95 transition">📖 Regras</button>
         <button type="button" id="btn-start-match" class="btn-accent flex-1 py-3.5 rounded-2xl text-sm tracking-wide shadow-lg flex items-center justify-center gap-2">
@@ -291,6 +329,8 @@
       <span id="rule-badge-hud" class="px-2 py-0.5 rounded-lg soft-panel text-[10px] font-extrabold uppercase shrink-0">Clássico</span>
     </div>
 
+    <div id="bot-takeover-banner" class="hidden w-full max-w-md mx-auto my-1 shrink-0 glass-panel rounded-2xl px-3 py-2 text-[11px] font-extrabold text-center" style="color: var(--accent);"></div>
+
     <div id="opponents-row" class="w-full max-w-md mx-auto my-1 shrink-0"></div>
 
     <div class="flex-1 min-h-0 flex flex-col justify-center items-center gap-2 my-0.5">
@@ -299,6 +339,7 @@
           <div id="turn-banner-title" class="text-xs font-extrabold truncate" style="color: var(--accent);">Sua Vez!</div>
           <div id="turn-banner-sub" class="text-[10px] truncate" style="color: var(--text-secondary);">Revele uma carta da mesa ou uma PONTA</div>
         </div>
+        <span id="turn-clock" class="hidden px-2 py-1 rounded-lg soft-panel text-[11px] font-black whitespace-nowrap shrink-0" style="color: var(--accent);">⏰ 20s</span>
         <div id="current-turn-slots" class="flex items-center gap-1.5 shrink-0"></div>
       </div>
 
